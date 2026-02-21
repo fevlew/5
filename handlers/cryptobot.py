@@ -1,169 +1,242 @@
-from aiogram.types import InlineKeyboardMarkup as IKM, InlineKeyboardButton as IKB
-from aiogram.utils.keyboard import InlineKeyboardBuilder
+import aiohttp
+import asyncio
+from aiogram import Router, F
+from aiogram.types import CallbackQuery, Message, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.filters import Command
+
 from app.config import config
+from database.storage import get_user, save_data, format_balance, pending_invoices
+from keyboards.inline import back_btn
 
-def _f(p):
-    if p >= 1_000_000_000: return f"{p//1_000_000_000}B"
-    if p >= 1_000_000: return f"{p//1_000_000}M"
-    if p >= 1_000: return f"{p//1_000}K"
-    return str(p)
+router = Router()
 
-def main_menu(bal):
-    b = InlineKeyboardBuilder()
-    b.row(IKB(text="🎰 Слоты", callback_data="game:slots"), IKB(text="🎲 Кубик", callback_data="game:dice"))
-    b.row(IKB(text="🎡 Рулетка", callback_data="game:roulette"), IKB(text="🚀 Краш", callback_data="game:crash"))
-    b.row(IKB(text="🪙 Монетка", callback_data="game:coinflip"), IKB(text="🎡 Колесо", callback_data="game:wheel"))
-    b.row(IKB(text="🏀 Баскет", callback_data="game:basketball"), IKB(text="🎯 Дартс", callback_data="game:darts"))
-    b.row(IKB(text="🛒 Магазин", callback_data="shop"), IKB(text="🎁 Бонусы", callback_data="bonuses"))
-    b.row(IKB(text="👤 Профиль", callback_data="profile"), IKB(text="📊 Топ", callback_data="top"))
-    return b.as_markup()
+API = "https://pay.crypt.bot/api"
+HEADERS = {"Crypto-Pay-API-Token": config.cryptobot_token}
 
-def shop_menu():
-    b = InlineKeyboardBuilder()
-    b.row(IKB(text="💳 ПОПОЛНИТЬ БАЛАНС", callback_data="shop:crypto"))
-    b.row(IKB(text="🪙 Баффы за монеты", callback_data="shop:coins"))
-    b.row(IKB(text="💎 Донат баффы (DC)", callback_data="shop:donate"))
-    b.row(IKB(text="💵 Купить DC", callback_data="shop:buy_dc"))
-    b.row(IKB(text="📦 Мои баффы", callback_data="shop:my_buffs"))
-    b.row(IKB(text="💸 Забрать кешбек", callback_data="shop:cashback"))
-    b.row(IKB(text="◀️ Назад", callback_data="menu"))
-    return b.as_markup()
 
 def crypto_menu():
+    from aiogram.utils.keyboard import InlineKeyboardBuilder
     b = InlineKeyboardBuilder()
     for pid, p in config.crypto_packages.items():
-        b.row(IKB(text=f"💵 ${p['usd']} → {p['name']}", callback_data=f"crypto:buy:{pid}"))
-    b.row(IKB(text="◀️ Назад", callback_data="shop"))
+        b.row(InlineKeyboardButton(text=f"💵 ${p['usd']} → {p['name']}", callback_data=f"crypto:buy:{pid}"))
+    b.row(InlineKeyboardButton(text="◀️ Назад", callback_data="shop"))
     return b.as_markup()
 
-def shop_levels():
-    b = InlineKeyboardBuilder()
-    lvls = [(1, "10K"), (2, "100K"), (3, "1M"), (4, "10M"), (5, "100M"), (6, "500M"), (7, "1B")]
-    for l, p in lvls:
-        b.row(IKB(text=f"{'⭐'*min(l,3)}{'🌟'*(l-3) if l>3 else ''} Ур.{l} ({p})", callback_data=f"shop:level:{l}"))
-    b.row(IKB(text="◀️ Назад", callback_data="shop"))
-    return b.as_markup()
 
-def shop_level_items(lvl):
-    b = InlineKeyboardBuilder()
-    for iid, item in config.shop_buffs.items():
-        if item["level"] == lvl:
-            b.row(IKB(text=f"{item['name']} — {_f(item['price'])}", callback_data=f"shop:buy:{iid}"))
-    b.row(IKB(text="◀️ Назад", callback_data="shop:coins"))
-    return b.as_markup()
+async def api(method, params=None):
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.post(f"{API}/{method}", headers=HEADERS, json=params or {}) as r:
+                return await r.json()
+    except Exception as e:
+        print(f"CryptoBot API error: {e}")
+        return {"ok": False, "error": str(e)}
 
-def shop_donate_menu():
-    b = InlineKeyboardBuilder()
-    for iid, item in config.donate_buffs.items():
-        b.row(IKB(text=f"{item['name']} — {item['price']} DC", callback_data=f"shop:dc_buy:{iid}"))
-    b.row(IKB(text="◀️ Назад", callback_data="shop"))
-    return b.as_markup()
 
-def buy_dc_menu():
-    b = InlineKeyboardBuilder()
-    b.row(IKB(text="💎 10 DC = 100M", callback_data="buy_dc:10"))
-    b.row(IKB(text="💎 50 DC = 500M", callback_data="buy_dc:50"))
-    b.row(IKB(text="💎 100 DC = 1B", callback_data="buy_dc:100"))
-    b.row(IKB(text="◀️ Назад", callback_data="shop"))
-    return b.as_markup()
+async def create_invoice(uid, pid):
+    p = config.crypto_packages.get(pid)
+    if not p:
+        return None
+    
+    r = await api("createInvoice", {
+        "currency_type": "fiat",
+        "fiat": "USD",
+        "amount": str(p["usd"]),
+        "description": f"ERAFOX Casino: {p['name']}",
+        "payload": f"{uid}:{pid}",
+        "expires_in": 3600
+    })
+    
+    if r.get("ok"):
+        inv = r["result"]
+        pending_invoices[inv["invoice_id"]] = {
+            "user_id": uid,
+            "pack_id": pid,
+            "coins": p["coins"],
+            "usd": p["usd"],
+            "status": "pending"
+        }
+        return inv
+    
+    print(f"Create invoice error: {r}")
+    return None
 
-def dice_menu():
-    b = InlineKeyboardBuilder()
-    b.row(IKB(text="💯 Точное (x5.5)", callback_data="dice:exact"))
-    b.row(IKB(text="📈 Больше", callback_data="dice:more"), IKB(text="📉 Меньше", callback_data="dice:less"))
-    b.row(IKB(text="2️⃣4️⃣6️⃣ Чёт", callback_data="dice:even"), IKB(text="1️⃣3️⃣5️⃣ Нечёт", callback_data="dice:odd"))
-    b.row(IKB(text="◀️ Назад", callback_data="menu"))
-    return b.as_markup()
 
-def dice_numbers(bt):
-    b = InlineKeyboardBuilder()
-    for i in range(1, 7): b.add(IKB(text=str(i), callback_data=f"dice_num:{bt}:{i}"))
-    b.adjust(3)
-    b.row(IKB(text="◀️ Назад", callback_data="game:dice"))
-    return b.as_markup()
+async def check_invoice(iid):
+    r = await api("getInvoices", {"invoice_ids": iid})
+    if r.get("ok") and r["result"].get("items"):
+        return r["result"]["items"][0]["status"]
+    return "unknown"
 
-def bet_menu(g):
-    b = InlineKeyboardBuilder()
-    for a in [100, 500, 1000]: b.add(IKB(text=f"🪙{a}", callback_data=f"bet:{g}:{a}"))
-    b.adjust(3)
-    for a in [5000, 10000, 50000]: b.add(IKB(text=f"💰{a//1000}K", callback_data=f"bet:{g}:{a}"))
-    b.adjust(3)
-    for a in [100000, 500000, 1000000]: b.add(IKB(text=f"💎{a//1000}K", callback_data=f"bet:{g}:{a}"))
-    b.adjust(3)
-    for a in [5000000, 10000000, 50000000]: b.add(IKB(text=f"🔥{a//1000000}M", callback_data=f"bet:{g}:{a}"))
-    b.adjust(3)
-    b.row(IKB(text="◀️ Назад", callback_data="menu"))
-    return b.as_markup()
 
-def roulette_menu():
-    b = InlineKeyboardBuilder()
-    b.row(IKB(text="🔢 Число (x35)", callback_data="roulette:number"))
-    b.row(IKB(text="🔴 Красное", callback_data="roulette:red"), IKB(text="⚫ Чёрное", callback_data="roulette:black"))
-    b.row(IKB(text="2️⃣ Чётное", callback_data="roulette:even"), IKB(text="1️⃣ Нечётное", callback_data="roulette:odd"))
-    b.row(IKB(text="◀️ Назад", callback_data="menu"))
-    return b.as_markup()
+async def process_payment(iid):
+    inv = pending_invoices.get(iid)
+    if not inv or inv["status"] == "paid":
+        return False
+    
+    user = get_user(inv["user_id"])
+    user["coins"] += inv["coins"]
+    user["total_donated"] = user.get("total_donated", 0) + inv["usd"]
+    save_data()
+    
+    pending_invoices[iid]["status"] = "paid"
+    return True
 
-def roulette_numbers():
-    b = InlineKeyboardBuilder()
-    for i in range(0, 37): b.add(IKB(text=str(i), callback_data=f"roulette_num:{i}"))
-    b.adjust(6)
-    b.row(IKB(text="◀️ Назад", callback_data="game:roulette"))
-    return b.as_markup()
 
-def crash_menu():
-    b = InlineKeyboardBuilder()
-    for m in [1.5, 2, 3, 5, 10]: b.add(IKB(text=f"x{m}", callback_data=f"crash:{m}"))
-    b.adjust(3)
-    b.row(IKB(text="◀️ Назад", callback_data="menu"))
-    return b.as_markup()
+@router.callback_query(F.data == "shop:crypto")
+async def crypto_shop(cb: CallbackQuery):
+    user = get_user(cb.from_user.id)
+    
+    text = f"""💳 <b>ПОПОЛНЕНИЕ @CryptoBot</b>
 
-def coinflip_menu():
-    b = InlineKeyboardBuilder()
-    b.row(IKB(text="🦅 Орёл", callback_data="coinflip:heads"))
-    b.row(IKB(text="🪙 Решка", callback_data="coinflip:tails"))
-    b.row(IKB(text="◀️ Назад", callback_data="menu"))
-    return b.as_markup()
+🪙 Баланс: {format_balance(user['coins'])}
+💵 Задоначено: ${user.get('total_donated', 0)}
 
-def bonuses_menu(can_daily):
-    b = InlineKeyboardBuilder()
-    b.row(IKB(text="🎁 Ежедневный" if can_daily else "⏳ Получен", callback_data="bonus:daily" if can_daily else "noop"))
-    b.row(IKB(text="👑 Купить VIP", callback_data="vip:menu"))
-    b.row(IKB(text="◀️ Назад", callback_data="menu"))
-    return b.as_markup()
+📦 <b>Пакеты:</b>
+💵 $5 → 50M монет
+💵 $10 → 90M монет (+80% бонус!)
+💵 $15 → 135M монет (+80% бонус!)
+💵 $25 → 250M монет (+100% бонус!)
+💵 $50 → 600M монет (+140% бонус!)
+💵 $100 → 1.5B монет (+200% бонус!)
 
-def vip_menu():
-    b = InlineKeyboardBuilder()
-    for k, v in config.vip_prices.items():
-        b.row(IKB(text=f"{v['name']} — {_f(v['price'])}", callback_data=f"vip:buy:{k}"))
-    b.row(IKB(text="◀️ Назад", callback_data="bonuses"))
-    return b.as_markup()
+⚡ Оплата: USDT, TON, BTC, ETH и др."""
+    
+    await cb.message.edit_text(text, reply_markup=crypto_menu(), parse_mode="HTML")
+    await cb.answer()
 
-def back_btn(to="menu"): return IKM(inline_keyboard=[[IKB(text="◀️ Назад", callback_data=to)]])
 
-def play_again(g):
-    b = InlineKeyboardBuilder()
-    b.row(IKB(text="🚀 Ещё!", callback_data=f"game:{g}"), IKB(text="🏠 Меню", callback_data="menu"))
-    return b.as_markup()
+@router.callback_query(F.data.startswith("crypto:buy:"))
+async def crypto_buy(cb: CallbackQuery):
+    pid = cb.data.split(":")[2]
+    p = config.crypto_packages.get(pid)
+    
+    if not p:
+        return await cb.answer("❌ Пакет не найден!", show_alert=True)
+    
+    await cb.answer("⏳ Создаю счёт...")
+    
+    inv = await create_invoice(cb.from_user.id, pid)
+    
+    if not inv:
+        await cb.message.answer("❌ Ошибка создания счёта. Проверьте токен CryptoBot.")
+        return
+    
+    url = inv.get("mini_app_invoice_url") or inv.get("pay_url")
+    iid = inv["invoice_id"]
+    
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💳 Оплатить в CryptoBot", url=url)],
+        [InlineKeyboardButton(text="✅ Я оплатил — проверить", callback_data=f"crypto:check:{iid}")],
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="shop:crypto")]
+    ])
+    
+    text = f"""💳 <b>СЧЁТ СОЗДАН</b>
 
-def play_again_reroll(g, bet):
-    b = InlineKeyboardBuilder()
-    b.row(IKB(text="🔄 Реролл", callback_data=f"reroll:{g}:{bet}"))
-    b.row(IKB(text="🚀 Ещё!", callback_data=f"game:{g}"), IKB(text="🏠 Меню", callback_data="menu"))
-    return b.as_markup()
+📦 Пакет: <b>{p['name']}</b>
+💵 К оплате: <b>${p['usd']}</b>
+🪙 Получите: <b>{format_balance(p['coins'])}</b>
 
-def admin_menu():
-    b = InlineKeyboardBuilder()
-    b.row(IKB(text="💰 Монеты", callback_data="admin:coins"), IKB(text="❌ Баны", callback_data="admin:bans"))
-    b.row(IKB(text="👑 VIP", callback_data="admin:vip"), IKB(text="💎 DC", callback_data="admin:dc"))
-    b.row(IKB(text="📊 Стата", callback_data="admin:stats"))
-    b.row(IKB(text="🚀 Рассылка", callback_data="admin:broadcast"))
-    return b.as_markup()
+⏱ Счёт действителен 60 минут
 
-def admin_coins():
-    b = InlineKeyboardBuilder()
-    b.row(IKB(text="💰 Выдать", callback_data="admin:give"))
-    b.row(IKB(text="💸 Забрать", callback_data="admin:take"))
-    b.row(IKB(text="◀️ Назад", callback_data="admin:menu"))
-    return b.as_markup()
+👆 Нажмите <b>"Оплатить в CryptoBot"</b>
+После оплаты нажмите <b>"Я оплатил"</b>"""
+    
+    await cb.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
 
-def admin_back(): return IKM(inline_keyboard=[[IKB(text="◀️ Админка", callback_data="admin:menu")]])
+
+@router.callback_query(F.data.startswith("crypto:check:"))
+async def crypto_check(cb: CallbackQuery):
+    iid = int(cb.data.split(":")[2])
+    
+    inv = pending_invoices.get(iid)
+    if not inv:
+        return await cb.answer("❌ Счёт не найден!", show_alert=True)
+    
+    if inv["status"] == "paid":
+        return await cb.answer("✅ Уже зачислено!", show_alert=True)
+    
+    status = await check_invoice(iid)
+    
+    if status == "paid":
+        success = await process_payment(iid)
+        
+        if success:
+            user = get_user(cb.from_user.id)
+            p = config.crypto_packages.get(inv["pack_id"])
+            
+            text = f"""✅ <b>ОПЛАТА УСПЕШНА!</b>
+
+📦 Пакет: {p['name']}
+🪙 Зачислено: <b>+{format_balance(p['coins'])}</b>
+
+💰 Новый баланс: <b>{format_balance(user['coins'])}</b>
+
+❤️ Спасибо за поддержку!"""
+            
+            await cb.message.edit_text(text, reply_markup=back_btn("menu"), parse_mode="HTML")
+            await cb.answer("✅ Монеты зачислены!", show_alert=True)
+        else:
+            await cb.answer("⚠️ Ошибка. Напишите админу.", show_alert=True)
+    
+    elif status == "expired":
+        await cb.answer("❌ Счёт истёк! Создайте новый.", show_alert=True)
+        pending_invoices[iid]["status"] = "expired"
+    
+    elif status == "active":
+        await cb.answer("⏳ Оплата не получена. Оплатите и попробуйте снова.", show_alert=True)
+    
+    else:
+        await cb.answer(f"⏳ Статус: {status}", show_alert=True)
+
+
+async def check_payments_bg(bot):
+    """Фоновая проверка платежей каждые 30 сек"""
+    while True:
+        try:
+            for iid, inv in list(pending_invoices.items()):
+                if inv["status"] != "pending":
+                    continue
+                
+                status = await check_invoice(iid)
+                
+                if status == "paid":
+                    success = await process_payment(iid)
+                    
+                    if success:
+                        user = get_user(inv["user_id"])
+                        p = config.crypto_packages.get(inv["pack_id"])
+                        
+                        try:
+                            await bot.send_message(
+                                inv["user_id"],
+                                f"✅ <b>Оплата получена!</b>\n\n🪙 +{format_balance(p['coins'])}\n💰 Баланс: {format_balance(user['coins'])}",
+                                parse_mode="HTML"
+                            )
+                        except:
+                            pass
+                
+                elif status == "expired":
+                    pending_invoices[iid]["status"] = "expired"
+                
+                await asyncio.sleep(1)
+        
+        except Exception as e:
+            print(f"Payment check error: {e}")
+        
+        await asyncio.sleep(30)
+
+
+@router.message(Command("check_crypto"))
+async def cmd_check_crypto(msg: Message):
+    """Проверка подключения к CryptoBot (только для админов)"""
+    if msg.from_user.id not in config.admin_ids:
+        return
+    
+    r = await api("getMe")
+    
+    if r.get("ok"):
+        app = r["result"]
+        await msg.answer(f"✅ <b>CryptoBot подключён!</b>\n\n🤖 App: {app.get('name')}\n💳 ID: {app.get('app_id')}", parse_mode="HTML")
+    else:
+        await msg.answer(f"❌ Ошибка: {r}")
